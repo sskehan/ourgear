@@ -1,7 +1,7 @@
 /* Our Gear v1.0 — purchases, receipts and warranties.
    Offline web app. Records live on the phone (IndexedDB) and sync to Dropbox. */
 'use strict';
-const APP_VERSION = '1.23';
+const APP_VERSION = '1.24';
 const DROPBOX_KEY = '5ddeosl2pq5dl33';
 const DATA_PATH = '/data/ourgear-data.json';
 const OWNERS = ['Shaun', 'Lyndsey', 'Alex', 'Shared'];
@@ -1455,8 +1455,11 @@ function saveDraftForm() {
 }
 function restoreDraftForm() {
   const form = document.querySelector('form[data-form="draft"]');
-  if (!form || !IMP_FORM || IMP_FORM.id !== form.dataset.id) return;
-  for (const [k, v] of Object.entries(IMP_FORM.vals)) { const el = form.elements[k]; if (el && el.type !== 'submit') el.value = v; }
+  if (!form) return;
+  const d = IMP && IMP.drafts[form.dataset.id];
+  const src = IMP_FORM && IMP_FORM.id === form.dataset.id ? IMP_FORM.vals : d && d.saved;
+  if (!src) return;
+  for (const [k, v] of Object.entries(src)) { const el = form.elements[k]; if (el && el.type !== 'submit') el.value = v; }
   const st = form.elements.status; if (st) { const b = document.getElementById('impAccept'), n = document.getElementById('impStatusNote'); if (b) b.textContent = st.value === 'Active' ? 'Accept' : 'Archive'; if (n) n.hidden = st.value === 'Active'; }
 }
 function draftFileSheet(dId, fId) {
@@ -1524,7 +1527,8 @@ function viewImport() {
     h += '<label class="field"><span>Still have it?</span><select name="status" id="impStatus">' + [['Active', 'Yes, still have it'], ['Disposed', 'No, disposed of'], ['Sold', 'No, sold'], ['Replaced', 'No, replaced']].map(([v, l]) => opt(v, 'Active', l)).join('') + '</select></label>';
     h += '<div class="muted" id="impStatusNote" hidden>It\'s kept on record with its receipts, and archived so it stays out of your lists and expiry alerts.</div>';
     if (d.files.some((f) => /^image\//.test(f.mime) || f.mime === 'application/pdf')) h += '<button class="btn quiet" type="button" data-act="impocr" data-id="' + d.id + '">Read receipt</button><div class="muted" id="impocrmsg" aria-live="polite"></div>';
-    h += '<div class="btns three"><button class="btn quiet" type="submit" name="act" value="skip">Skip</button><button class="btn" type="submit" name="act" value="merge">Merge</button>' +
+    if (d.later) h += '<div class="muted">You put this one off earlier. What you typed then is filled back in.</div>';
+    h += '<div class="btns four"><button class="btn quiet" type="submit" name="act" value="skip">Skip</button><button class="btn quiet" type="submit" name="act" value="later">Later</button><button class="btn" type="submit" name="act" value="merge">Merge</button>' +
       '<button class="btn primary" type="submit" name="act" value="accept" id="impAccept">Accept</button></div>' +
       '<button class="btn quiet" type="submit" name="act" value="acceptsplit">' + I.plus + 'Accept, then add more items on this receipt</button></form>';
   }
@@ -3365,6 +3369,17 @@ document.addEventListener('submit', async (e) => {
   } else if (kind === 'draft') {
     const d = IMP.drafts[form.dataset.id], act = e.submitter ? e.submitter.value : 'accept';
     if (act !== 'merge') IMP_FORM = null;
+    if (act === 'later') {
+      // Keep it, with what's been typed, and move it to the back of its pile.
+      d.saved = Object.fromEntries(Array.from(fd.entries()).filter(([k]) => k !== 'act'));
+      d.later = Date.now();
+      IMP.order = IMP.order.filter((x) => x !== d.id).concat(d.id);
+      IMP_FORM = null;
+      await saveImport(); render();
+      const left = impPending(d.pile).length;
+      toast(left > 1 ? 'Moved to the back of the pile. It comes round again after the other ' + (left - 1) + '.' : 'Kept for later. It\'s the only one left in this pile.');
+      return;
+    }
     if (act === 'skip') {
       d.status = 'skipped';
       for (const f of d.files) { await idb.del('blobs', f.id); await dropThumb(f.id); }
