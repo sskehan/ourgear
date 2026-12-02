@@ -1,7 +1,7 @@
 /* Our Gear v1.0 — purchases, receipts and warranties.
    Offline web app. Records live on the phone (IndexedDB) and sync to Dropbox. */
 'use strict';
-const APP_VERSION = '1.20';
+const APP_VERSION = '1.22';
 const DROPBOX_KEY = '5ddeosl2pq5dl33';
 const DATA_PATH = '/data/ourgear-data.json';
 const OWNERS = ['Shaun', 'Lyndsey', 'Alex', 'Shared'];
@@ -685,6 +685,7 @@ function badge(st) { return '<span class="badge b-' + st.kind + '">' + esc(st.la
 function opt(v, cur, label) { return '<option value="' + esc(v) + '"' + (String(v) === String(cur == null ? '' : cur) ? ' selected' : '') + '>' + esc(label == null ? v : label) + '</option>'; }
 const SV = (paths, size) => '<svg width="' + (size || 22) + '" height="' + (size || 22) + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + paths + '</svg>';
 const I = {
+  scan: SV('<path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2"/><path d="M8 8v8M11 8v8M14 8v8M17 8v8"/>', 22),
   chevdown: SV('<path d="M6 9l6 6 6-6"/>', 20),
   filter: SV('<path d="M4 5h16l-6 7.5V19l-4 1.5v-8z"/>', 18),
   finger: SV('<path d="M18.9 7a8 8 0 0 1 1.1 5v1a6 6 0 0 0 .8 3"/><path d="M8 11a4 4 0 0 1 8 0v1a10 10 0 0 0 2 6"/><path d="M12 11v2a14 14 0 0 0 2.5 8"/><path d="M8 15a18 18 0 0 0 1.8 6"/><path d="M4.9 19a22 22 0 0 1 -.9 -7v-1a8 8 0 0 1 12 -6.95"/>', 28),
@@ -927,8 +928,8 @@ function viewItemEdit(id) {
   h += '<main><form class="form" data-form="item" data-id="' + esc(id || '') + '">';
   h += f('name', 'Item name', it.name, 'text', 'req');
   h += '<label class="field"><span>Category</span><select name="category">' + opt('', it.category, 'Choose…') + D.lists.categories.map((c) => opt(c, it.category)).join('') + '</select></label>';
-  h += '<div class="grid2">' + f('brand', 'Brand', it.brand) + f('model', 'Model', it.model) + '</div>';
-  h += f('serial', 'Serial number', it.serial);
+  h += f('brand', 'Brand', it.brand) + scanField('model', 'Model', it.model);
+  h += scanField('serial', 'Serial number', it.serial, 'Type it, or tap the scan button');
   h += '<label class="field"><span>Property</span><select name="propertyId">' + D.lists.properties.map((p) => opt(p.id, it.propertyId, p.name + ' (' + p.type + ')')).join('') + '</select></label>';
   h += '<div class="grid2"><label class="field"><span>Location</span><input name="location" list="locs" value="' + esc(it.location || '') + '" placeholder="Living"></label>' +
     '<label class="field"><span>Belongs to</span><select name="owner">' + peopleList().concat(it.owner && !peopleList().includes(it.owner) ? [it.owner] : []).map((o) => opt(o, it.owner)).join('') + '</select></label></div>';
@@ -1894,37 +1895,63 @@ function ourTaxText(it) {
     it.store ? 'From ' + it.store : '', it.price !== '' && it.price != null ? 'Price ' + fmtMoney(it.price) : ''].filter(Boolean).join('\n');
 }
 /* Get copies of the item's receipts (from this phone, or Dropbox) to hand over. */
-async function receiptCopies(it) {
-  const recs = itemFiles(it.id).filter((f) => RECEIPT_KINDS.includes(f.kind)).slice(0, 4), out = [];
-  let missing = 0;
-  for (const f of recs) {
+/* Copies of chosen files (from this phone, or Dropbox) to hand over to Our Tax. */
+async function fileCopies(ids) {
+  const out = []; let missing = 0;
+  for (const id of ids) {
+    const f = D.files[id]; if (!f || f.deleted) continue;
     try {
       let b = await idb.get('blobs', f.id);
       if (!b && f.path && DBX.connected() && navigator.onLine) { const r = await DBX.download(f.path); if (r) b = r.blob; }
-      if (b) out.push({ name: f.name || (f.kind + '.' + (/pdf/.test(f.mime || '') ? 'pdf' : 'jpg')), type: f.mime || b.type || 'image/jpeg', blob: b }); else missing++;
+      if (b) out.push({ name: f.origName || f.name || (f.kind + '.' + (/pdf/.test(f.mime || '') ? 'pdf' : 'jpg')), type: f.mime || b.type || 'image/jpeg', blob: b }); else missing++;
     } catch (e) { missing++; }
   }
-  return { files: out, missing, total: recs.length };
+  return { files: out, missing, total: ids.length };
 }
+async function receiptCopies(it) { return fileCopies(itemFiles(it.id).filter((f) => RECEIPT_KINDS.includes(f.kind)).slice(0, 4).map((f) => f.id)); }
+/* Which of an item's files go to Our Tax: receipts and tax invoices; if it has none, emails and other documents
+   (an online order's emailed receipt is often saved as one of those). Photos, manuals etc. stay unticked. */
+function taxFilesDefault(fs) {
+  const rec = fs.filter((f) => RECEIPT_KINDS.includes(f.kind));
+  return (rec.length ? rec : fs.filter((f) => ['Email', 'Other'].includes(f.kind))).map((f) => f.id);
+}
+let TAX_SEND = null; // { itemId, hid, seq }
 async function prepareSendToTax(it) {
-  openSheet('<h2>Send to Our Tax</h2><div class="muted">Getting the receipt ready…</div>');
-  const rc = await receiptCopies(it);
-  const hid = uid();
-  let boxed = true;
-  try { await HANDOFF.put('tax:' + hid, Object.assign(ourTaxDetails(it), { receipts: rc.files, at: Date.now() })); } catch (e) { boxed = false; }
+  const fs = itemFiles(it.id).filter((f) => f.kind !== 'Claim pack');
+  const ticked = new Set(taxFilesDefault(fs));
+  TAX_SEND = { itemId: it.id, hid: uid(), seq: 0 };
   try { await navigator.clipboard.writeText(ourTaxText(it)); } catch (e) { /* clipboard not allowed */ }
   const person = taxPerson(it);
-  const rline = !rc.total ? 'No receipt saved for this item. You can add a photo in Our Tax.'
-    : rc.files.length === rc.total ? (rc.total === 1 ? 'The receipt goes with it.' : 'All ' + rc.total + ' receipts go with it.')
-    : rc.files.length + ' of ' + rc.total + ' receipts go with it (the rest need internet to fetch from Dropbox).';
   openSheet('<h2>Send to Our Tax</h2>' +
     '<div class="card pad"><div class="t" style="font-weight:700">' + esc(ourTaxDetails(it).desc) + '</div><div class="muted">' +
     esc([it.price !== '' && it.price != null ? fmtMoney(it.price) : 'No price', it.purchaseDate ? fmtDate(it.purchaseDate) : '', it.store || ''].filter(Boolean).join(' · ')) + '</div></div>' +
-    '<p>Goes to <b>' + esc(person ? person + '’s' : 'this phone’s') + '</b> claims' + (person ? '' : ' (it doesn’t belong to Shaun or Lyndsey, so you can choose in Our Tax)') + '. ' + esc(rline) + '</p>' +
+    '<p>Goes to <b>' + esc(person ? person + '’s' : 'this phone’s') + '</b> claims' + (person ? '.' : ' (it doesn’t belong to Shaun or Lyndsey, so you can choose in Our Tax).') + '</p>' +
+    (fs.length ? '<div class="field"><span>Files to send with it</span></div><div class="pickfiles" id="taxfiles">' + fs.map((f) =>
+      '<label><input type="checkbox" name="taxfile" value="' + f.id + '"' + (ticked.has(f.id) ? ' checked' : '') + '><img data-thumb="' + f.id + '" alt=""><span>' + esc(f.kind) + '</span></label>').join('') + '</div>'
+      : '<p class="muted">This item has no files saved. You can add a photo of the receipt in Our Tax.</p>') +
+    '<p class="muted" id="taxstatus" aria-live="polite"></p>' +
     '<p class="muted">You set the work use % in Our Tax, then tap Save expense. The details are also copied, ready to paste.</p>' +
-    (boxed ? '' : '<p class="muted">This browser couldn’t hold the receipt for Our Tax, so add the photo there.</p>') +
-    '<a class="btn primary" target="_blank" rel="noopener" data-act="taxopened" data-id="' + it.id + '" href="' + esc(ourTaxLink(it, boxed ? hid : '')) + '">Open Our Tax</a>' +
+    '<a class="btn primary" target="_blank" rel="noopener" data-act="taxopened" data-id="' + it.id + '" id="taxgo" href="' + esc(ourTaxLink(it, TAX_SEND.hid)) + '">Open Our Tax</a>' +
     '<button class="btn quiet" data-act="closesheet">Cancel</button>');
+  hydrateThumbs();
+  await readyTaxBox();
+}
+/* Put the item and the ticked files in the hand-off box. "Open Our Tax" waits until it's ready. */
+async function readyTaxBox() {
+  const ts = TAX_SEND; if (!ts) return;
+  const it = D.items[ts.itemId], seq = ++ts.seq;
+  const go = $('#taxgo'), st = $('#taxstatus');
+  const ids = Array.from(document.querySelectorAll('#taxfiles input[name="taxfile"]:checked')).map((i) => i.value);
+  if (go) { go.classList.add('waiting'); go.setAttribute('aria-disabled', 'true'); go.textContent = 'Getting ' + (ids.length ? (ids.length === 1 ? 'the file' : ids.length + ' files') : 'it') + ' ready…'; }
+  const rc = await fileCopies(ids);
+  if (!TAX_SEND || seq !== ts.seq) return; // ticks changed meanwhile
+  let boxed = true;
+  try { await HANDOFF.put('tax:' + ts.hid, Object.assign(ourTaxDetails(it), { receipts: rc.files, at: Date.now() })); } catch (e) { boxed = false; }
+  if (st) st.textContent = !boxed ? 'This browser couldn’t hold the files for Our Tax, so add the photo there.'
+    : !ids.length ? 'No files ticked, so only the details go. Tick the receipt above to send it too.'
+    : rc.files.length === ids.length ? (ids.length === 1 ? 'The ticked file goes with it.' : 'All ' + ids.length + ' ticked files go with it.')
+    : rc.files.length + ' of ' + ids.length + ' files go with it (the rest need internet to fetch from Dropbox).';
+  if (go) { go.classList.remove('waiting'); go.removeAttribute('aria-disabled'); go.textContent = 'Open Our Tax'; if (!boxed) go.href = ourTaxLink(it, ''); }
 }
 /* Notes left by Our Tax: saved (show it on the item) or removed (clear it). */
 async function collectTaxNotes() {
@@ -2608,6 +2635,152 @@ async function pinAskSubmit(form) {
   if (!(await checkPin(pin))) { toast('Wrong PIN'); return; }
   const f = PIN_THEN; PIN_THEN = null; closeSheet(); if (f) await f();
 }
+/* ---------- v1.21: barcode scanner for serial and model numbers ----------
+   Opens the camera inside Our Gear (so the phone can't close the app mid-scan), reads barcodes and QR codes with the
+   phone's built-in reader, or the bundled backup reader (zxing.min.js) where there isn't one, and always shows what it
+   found so you can check it. Labels with no barcode: "Read text instead" uses the receipt reader on the camera picture. */
+let SCAN = null;
+const SCAN_FORMATS = ['code_128', 'code_39', 'code_93', 'codabar', 'ean_13', 'ean_8', 'upc_a', 'upc_e', 'itf', 'qr_code', 'data_matrix', 'pdf417', 'aztec'];
+
+/* A form box with a scan button beside it (used for Serial and Model). */
+function scanField(name, label, value, ph) {
+  return '<label class="field"><span>' + esc(label) + '</span><div class="storerow"><input name="' + name + '" value="' + esc(value || '') + '" autocomplete="off"' + (ph ? ' placeholder="' + esc(ph) + '"' : '') + '>' +
+    '<button type="button" class="storebtn scanbtn" data-act="scanopen" data-for="' + name + '" aria-label="Scan ' + esc(label.toLowerCase()) + ' barcode">' + I.scan + '</button></div></label>';
+}
+
+async function openScanner(input, label) {
+  closeScanner();
+  const el = document.createElement('div');
+  el.id = 'scanner'; el.className = 'scanner'; el.setAttribute('role', 'dialog'); el.setAttribute('aria-modal', 'true'); el.setAttribute('aria-label', 'Scan ' + label);
+  el.innerHTML = '<div class="scan-top"><b>Scan ' + esc(label.toLowerCase()) + '</b><button class="iconbtn" data-act="scanclose" aria-label="Close">✕</button></div>' +
+    '<div class="scan-view"><video playsinline muted autoplay></video><div class="scan-frame" aria-hidden="true"></div></div>' +
+    '<div class="scan-msg" id="scanmsg" aria-live="polite">Starting the camera…</div>' +
+    '<div class="scan-results" id="scanres"></div>' +
+    '<div class="scan-btns"><button class="btn" data-act="scantorch" id="scantorch" hidden>Torch on</button>' +
+    '<button class="btn" data-act="scantext">Read text instead</button></div>';
+  document.body.appendChild(el);
+  document.body.classList.add('scanning');
+  SCAN = { input, label, el, stream: null, timer: null, busy: false, torch: false, found: false };
+  const msg = (t) => { const m = document.getElementById('scanmsg'); if (m) m.textContent = t; };
+  try {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('nocam');
+    SCAN.stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+  } catch (e) {
+    msg(e && e.name === 'NotAllowedError' ? 'Our Gear isn\'t allowed to use the camera. Allow it in your phone\'s settings (Apps → Chrome or Samsung Internet → Permissions → Camera), then try again.'
+      : 'Couldn\'t start the camera on this phone. Type the number in instead.');
+    return;
+  }
+  if (!SCAN) { return; }
+  const v = el.querySelector('video'); v.srcObject = SCAN.stream;
+  try { await v.play(); } catch (e) { /* autoplay with muted usually works */ }
+  const track = SCAN.stream.getVideoTracks()[0];
+  try { if (track.getCapabilities && track.getCapabilities().torch) document.getElementById('scantorch').hidden = false; } catch (e) { /* no torch */ }
+  msg('Point at the barcode. Hold steady about a hand\'s width away.');
+  try { SCAN.read = await barcodeReader(); } catch (e) { msg('The barcode reader couldn\'t load. Try "Read text instead", or type the number.'); return; }
+  scanLoop();
+}
+
+/* The phone's own barcode reader if it has one, otherwise the bundled backup. Returns async (video) => [values]. */
+async function barcodeReader() {
+  if ('BarcodeDetector' in window) {
+    try {
+      const have = await BarcodeDetector.getSupportedFormats();
+      const formats = SCAN_FORMATS.filter((f) => have.includes(f));
+      if (formats.length) {
+        const d = new BarcodeDetector({ formats });
+        return async (video) => (await d.detect(video)).map((b) => ({ value: b.rawValue, format: b.format }));
+      }
+    } catch (e) { /* fall through to the backup reader */ }
+  }
+  if (typeof ZXing === 'undefined') await loadScript('zxing.min.js');
+  const hints = new Map();
+  hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+  const reader = new ZXing.MultiFormatReader(); reader.setHints(hints);
+  const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d', { willReadFrequently: true });
+  return async (video) => {
+    const w = video.videoWidth, h = video.videoHeight; if (!w || !h) return [];
+    const scale = Math.min(1, 1280 / w); canvas.width = Math.round(w * scale); canvas.height = Math.round(h * scale);
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    try {
+      const src = new ZXing.HTMLCanvasElementLuminanceSource(canvas);
+      const r = reader.decode(new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(src)));
+      return r ? [{ value: r.getText(), format: String(ZXing.BarcodeFormat[r.getBarcodeFormat()] || '').toLowerCase() }] : [];
+    } catch (e) { return []; } finally { reader.reset(); }
+  };
+}
+function scanLoop() {
+  if (!SCAN || SCAN.found) return;
+  SCAN.timer = setTimeout(async () => {
+    if (!SCAN || SCAN.found) return;
+    const v = SCAN.el.querySelector('video');
+    let res = [];
+    try { if (v.readyState >= 2) res = await SCAN.read(v); } catch (e) { res = []; }
+    res = res.filter((r) => r.value && r.value.trim());
+    if (res.length && SCAN) showScanResults(res.map((r) => ({ value: r.value.trim(), note: barcodeNote(r) })), 'Found:');
+    else scanLoop();
+  }, 250);
+}
+/* A hint when a barcode is probably the product code rather than the serial. */
+function barcodeNote(r) {
+  if (/^(ean_13|ean_8|upc_a|upc_e)$/.test(r.format || '') || /^\d{12,13}$/.test(r.value)) return 'Looks like a product barcode (EAN), not a serial';
+  return '';
+}
+function showScanResults(list, heading) {
+  if (!SCAN) return;
+  SCAN.found = true;
+  const seen = new Set(), uniq = list.filter((x) => !seen.has(x.value) && seen.add(x.value)).slice(0, 8);
+  document.getElementById('scanmsg').textContent = heading;
+  document.getElementById('scanres').innerHTML = uniq.map((x) => '<button class="scanopt" data-act="scanuse" data-v="' + esc(x.value) + '"><b>' + esc(x.value) + '</b>' +
+    (x.note ? '<span>' + esc(x.note) + '</span>' : '') + '<em>Use this</em></button>').join('') +
+    '<button class="btn quiet" data-act="scanagain">Scan again</button>';
+}
+async function scanText() {
+  if (!SCAN || !SCAN.stream) return;
+  const v = SCAN.el.querySelector('video'); if (!v.videoWidth) return;
+  SCAN.found = true; clearTimeout(SCAN.timer);
+  const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight; c.getContext('2d').drawImage(v, 0, 0);
+  document.getElementById('scanres').innerHTML = '';
+  document.getElementById('scanmsg').textContent = 'Reading the text on the label. The first time can take up to 30 seconds.';
+  try {
+    const w = await getOcr();
+    const r = await w.recognize(await canvasBlob(c, 0.92));
+    if (!SCAN) return;
+    const cands = numberCandidates(r.data.text || '', SCAN.input.name);
+    if (cands.length) showScanResults(cands.map((value) => ({ value, note: /[O0]/.test(value) && cands.some((c) => c !== value && c.replace(/O/g, '0') === value.replace(/O/g, '0')) ? 'Check: letter O or number 0?' : '' })), 'Found in the text. Check it against the label:');
+    else { document.getElementById('scanmsg').textContent = 'Couldn\'t find a ' + SCAN.label.toLowerCase() + ' in the text. Get closer, add light, or type it in.'; document.getElementById('scanres').innerHTML = '<button class="btn quiet" data-act="scanagain">Try again</button>'; }
+  } catch (e) { document.getElementById('scanmsg').textContent = 'Couldn\'t read the text: ' + String(e.message || e).slice(0, 80); }
+}
+/* Likely serial or model numbers in label text: ones after "S/N", "Serial", "Model" first, then other letter-and-digit codes. */
+function numberCandidates(text, field) {
+  const t = String(text || '').toUpperCase().replace(/[|]/g, 'I');
+  const out = [];
+  const lab = field === 'model' ? /(?:MODEL|MOD\.|M\/N|TYPE)\s*(?:NO\.?|NUMBER|#)?\s*[:#.]?\s*([A-Z0-9][A-Z0-9\-\/.]{2,24})/g
+    : /(?:S\/N|SN|SER\.?|SERIAL)\s*(?:NO\.?|NUMBER|#)?\s*[:#.]?\s*([A-Z0-9][A-Z0-9\-\/]{3,29})/g;
+  let m; while ((m = lab.exec(t))) out.push(m[1].replace(/[.\-\/]+$/, ''));
+  (t.match(/\b[A-Z0-9][A-Z0-9\-]{5,24}\b/g) || []).forEach((w) => { if (/\d/.test(w) && /[A-Z]|\d{6,}/.test(w) && !/^(SERIAL|MODEL)/.test(w)) out.push(w); });
+  // Power ratings and the like aren't serials (220-240V, 2000W, 50HZ).
+  const real = out.filter((w) => !/^\d+(-\d+)?(V|W|HZ|A|KG|MM|L)$/.test(w));
+  // The text reader can mistake 0 for O: also offer the version with 0 where an O sits at the start or beside a digit.
+  const withAlt = [];
+  real.forEach((w) => { withAlt.push(w); const alt = w.replace(/O(?=\d)|(?<=\d)O|^O/g, '0'); if (alt !== w) withAlt.push(alt); });
+  return Array.from(new Set(withAlt)).slice(0, 8);
+}
+function closeScanner() {
+  if (!SCAN) return;
+  clearTimeout(SCAN.timer);
+  try { SCAN.stream && SCAN.stream.getTracks().forEach((t) => t.stop()); } catch (e) { /* ignore */ }
+  if (SCAN.el) SCAN.el.remove();
+  document.body.classList.remove('scanning');
+  SCAN = null;
+}
+async function toggleTorch() {
+  if (!SCAN || !SCAN.stream) return;
+  const t = SCAN.stream.getVideoTracks()[0]; SCAN.torch = !SCAN.torch;
+  try { await t.applyConstraints({ advanced: [{ torch: SCAN.torch }] }); } catch (e) { SCAN.torch = false; }
+  const b = document.getElementById('scantorch'); if (b) b.textContent = SCAN.torch ? 'Torch off' : 'Torch on';
+}
+window.addEventListener('hashchange', closeScanner);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') closeScanner(); });
 /* A text box that grows to show everything typed in it. */
 function growBox(t) { t.style.height = 'auto'; t.style.height = Math.max(t.scrollHeight + 2, 64) + 'px'; }
 /* If Android closes Our Gear while the camera or gallery is open, remember what was being added so it can carry on. */
@@ -2775,6 +2948,16 @@ const ACT = {
   addfile(el) { addFileSheet(el.dataset.id); },
   filesheet(el) { fileSheet(el.dataset.id, el.dataset.item); },
   closesheet() { closeSheet(); },
+  scanopen(el) { const form = el.closest('form'), i = form && form.elements[el.dataset.for]; if (i) openScanner(i, el.dataset.for === 'model' ? 'Model' : 'Serial number'); },
+  scanuse(el) {
+    if (!SCAN) return; const i = SCAN.input, label = SCAN.label;
+    i.value = el.dataset.v; i.dispatchEvent(new Event('input', { bubbles: true })); i.dispatchEvent(new Event('change', { bubbles: true }));
+    closeScanner(); toast(label + ' filled in. Check it before saving.');
+  },
+  scanagain() { if (!SCAN) return; SCAN.found = false; document.getElementById('scanres').innerHTML = ''; document.getElementById('scanmsg').textContent = 'Point at the barcode. Hold steady about a hand\'s width away.'; if (SCAN.read) scanLoop(); },
+  scantext() { scanText(); },
+  scantorch() { toggleTorch(); },
+  scanclose() { closeScanner(); },
   storeopen(el) { const box = el.closest('.storebox'), l = box.querySelector('.storelist'); if (l.hidden) showStores(box, ''); else hideStores(box); },
   storepick(el) {
     const box = el.closest('.storebox'), i = box.querySelector('input[data-store]');
@@ -3004,7 +3187,8 @@ const ACT = {
   },
   async delsvc(el) { if (!confirm('Delete this service job?')) return; const s = D.services[el.dataset.id]; s.deleted = true; touch(s); await saveData(); closeSheet(); render(); },
   async sendtax(el) { await prepareSendToTax(D.items[el.dataset.id]); },
-  async taxopened(el) { const it = D.items[el.dataset.id]; closeSheet(); if (it && !it.taxClaim) { it.sentToTax = todayISO(); touch(it); await saveData(); render(); } },
+  async taxopened(el, e) {
+    if (el.getAttribute('aria-disabled') === 'true') { if (e) e.preventDefault(); toast('One moment, the files are still being got ready'); return; } const it = D.items[el.dataset.id]; closeSheet(); if (it && !it.taxClaim) { it.sentToTax = todayISO(); touch(it); await saveData(); render(); } },
   async invpdf(el) {
     el.disabled = true; el.textContent = 'Making PDF…';
     try { const bytes = await buildInventoryPdf(); readySheet(new Blob([bytes], { type: 'application/pdf' }), 'Contents-inventory-' + todayISO() + '.pdf', 'Inventory ready', inventoryRows().length + ' items'); }
@@ -3106,6 +3290,7 @@ document.addEventListener('change', async (e) => {
   if (t.id === 'fst') { ITEMS_SHOWN = ITEMS_PAGE; ITEMS_F.st = t.value; render(); return; }
   if (t.id === 'repProp') { REP.prop = t.value; render(); return; }
   if (t.id === 'repArch') { REP.arch = t.checked; render(); return; }
+  if (t.name === 'taxfile') { readyTaxBox(); return; }
   if (t.id === 'impStatus') { const b = $('#impAccept'), n = $('#impStatusNote'); if (b) b.textContent = t.value === 'Active' ? 'Accept' : 'Archive'; if (n) n.hidden = t.value === 'Active'; return; }
   if (t.id === 'lockAfter') { const c = lockCfg(); if (c) { c.after = +t.value; saveLockCfg(c); toast('Saved'); } return; }
   if (t.id === 'ownerSel') { S.owner = t.value; saveSettings(); toast('Saved'); return; }

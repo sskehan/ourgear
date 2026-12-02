@@ -32,6 +32,8 @@ All files go in the main folder of the repo. No subfolders needed.
 
 ## Version history
 
+- 1.22: Send to Our Tax lists the item's files with tick boxes: receipts and tax invoices are ticked (or, if there are none, emails and other documents), and you can tick or untick any of them; Open Our Tax waits until the ticked files are ready
+- 1.21: barcode scanner for Serial and Model (scan button beside each box on the item form): reads barcodes and QR codes with the camera inside Our Gear, with a torch button; "Read text instead" for labels without a barcode. New files: zxing.min.js (backup barcode reader, MIT licence in zxing-LICENSE.txt)
 - 1.20: after adding several items from one receipt, each warranty you save takes you back to the list of those items (ticked off as you go); store boxes have a drop-down of stores used before (most used first), which also filters as you type
 - 1.19: fixed photos sometimes being lost after taking them (a sync finishing while the camera was open redrew the screen); if the phone closes Our Gear while the camera is open, it now explains and offers the gallery; Items search shows results straight under the search box (filters behind a Filters button, menu bar hidden while typing, the keyboard's search key closes the keyboard)
 - 1.18: warranty Covers is a full-width box that grows to show everything typed, and shows in full on the Warranty tab; warranty type "Maker" renamed "Manufacturer" (existing warranties are renamed automatically)
