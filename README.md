@@ -32,6 +32,7 @@ All files go in the main folder of the repo. No subfolders needed.
 
 ## Version history
 
+- 1.23: an item already marked In Our Tax has "Not showing in Our Tax? Send again" (Our Tax opens the existing expense if it has it, so nothing is doubled)
 - 1.22: Send to Our Tax lists the item's files with tick boxes: receipts and tax invoices are ticked (or, if there are none, emails and other documents), and you can tick or untick any of them; Open Our Tax waits until the ticked files are ready
 - 1.21: barcode scanner for Serial and Model (scan button beside each box on the item form): reads barcodes and QR codes with the camera inside Our Gear, with a torch button; "Read text instead" for labels without a barcode. New files: zxing.min.js (backup barcode reader, MIT licence in zxing-LICENSE.txt)
 - 1.20: after adding several items from one receipt, each warranty you save takes you back to the list of those items (ticked off as you go); store boxes have a drop-down of stores used before (most used first), which also filters as you type

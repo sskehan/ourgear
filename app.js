@@ -1,7 +1,7 @@
 /* Our Gear v1.0 — purchases, receipts and warranties.
    Offline web app. Records live on the phone (IndexedDB) and sync to Dropbox. */
 'use strict';
-const APP_VERSION = '1.22';
+const APP_VERSION = '1.23';
 const DROPBOX_KEY = '5ddeosl2pq5dl33';
 const DATA_PATH = '/data/ourgear-data.json';
 const OWNERS = ['Shaun', 'Lyndsey', 'Alex', 'Shared'];
@@ -1970,7 +1970,8 @@ function ourTaxHTML(it) {
   const tc = it.taxClaim;
   return '<div class="card pad form"><div class="t" style="font-weight:700">Work deduction</div>' +
     (tc ? '<div><span class="badge b-ok">In Our Tax</span></div><div class="muted">' + esc([tc.person ? tc.person + '’s claims' : '', tc.fy ? tc.fy + ' tax year' : '', tc.pct != null ? tc.pct + '% work use' : '', tc.claim != null ? fmtMoney(tc.claim) + ' recorded' : ''].filter(Boolean).join(' · ')) + '</div>' +
-      '<a class="btn" target="_blank" rel="noopener" href="' + esc(OURTAX_URL + '?gearitem=' + encodeURIComponent(it.id)) + '">Open in Our Tax</a>'
+      '<a class="btn" target="_blank" rel="noopener" href="' + esc(OURTAX_URL + '?gearitem=' + encodeURIComponent(it.id)) + '">Open in Our Tax</a>' +
+      '<button class="btn quiet" data-act="sendtax" data-id="' + it.id + '">Not showing in Our Tax? Send again</button>'
     : (it.sentToTax ? '<div class="muted">Opened in Our Tax on ' + esc(fmtDate(it.sentToTax)) + ' but not saved there yet.</div>' : '<div class="muted">Not in Our Tax yet.</div>') +
       '<button class="btn primary" data-act="sendtax" data-id="' + it.id + '">Send to Our Tax</button>') + '</div>';
 }
