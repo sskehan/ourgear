@@ -32,6 +32,7 @@ All files go in the main folder of the repo. No subfolders needed.
 
 ## Version history
 
+- 1.26: Evernote review has Model and Serial number boxes, each with the barcode scan button (Accept saves them to the item; Merge fills them in if the item has none, different ones go in its notes), plus Take a photo and Add photos or PDFs to add your own pictures to a note before you accept it
 - 1.25: barcode scanner: Zoom button (hold the phone further back so it can focus), Switch camera (back cameras only; your choice is remembered) and continuous autofocus where the phone supports it
 - 1.24: Evernote review has a Later button: the note goes to the back of its pile with its pictures and anything you've typed, and comes round again after the others
 - 1.23: an item already marked In Our Tax has "Not showing in Our Tax? Send again" (Our Tax opens the existing expense if it has it, so nothing is doubled)

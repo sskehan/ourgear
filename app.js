@@ -1,7 +1,7 @@
 /* Our Gear v1.0 — purchases, receipts and warranties.
    Offline web app. Records live on the phone (IndexedDB) and sync to Dropbox. */
 'use strict';
-const APP_VERSION = '1.25';
+const APP_VERSION = '1.26';
 const DROPBOX_KEY = '5ddeosl2pq5dl33';
 const DATA_PATH = '/data/ourgear-data.json';
 const OWNERS = ['Shaun', 'Lyndsey', 'Alex', 'Shared'];
@@ -1430,22 +1430,49 @@ function draftFileRecs(d, itemId) {
 }
 function acceptDraft(d, vals, archived) {
   if (vals.status && vals.status !== 'Active') archived = true; // disposed of, sold or replaced: kept on record, out of the way
-  const it = touch({ id: uid(), createdAt: Date.now(), name: vals.name || d.title, category: vals.category || '', brand: '', model: '', serial: '',
+  const it = touch({ id: uid(), createdAt: Date.now(), name: vals.name || d.title, category: vals.category || '', brand: '', model: (vals.model || '').trim(), serial: (vals.serial || '').trim(),
     propertyId: vals.propertyId || (D.lists.properties[0] || {}).id, location: vals.location || '', spot: '', owner: 'Shared', store: vals.store || '',
     purchaseDate: vals.date || '', installDate: '', price: vals.total === '' || vals.total == null ? '' : +vals.total, replacementValue: '', status: vals.status || 'Active',
     work: false, notes: d.text + (d.tags ? '\n\nTags: ' + d.tags : '') + '\n\n(Imported from ' + IMP.source + ')', archived: !!archived, archivedAt: archived ? Date.now() : null });
   D.items[it.id] = it;
   draftFileRecs(Object.assign({}, d, { date: vals.date, store: vals.store, total: vals.total }), it.id).forEach((f) => { D.files[f.id] = f; });
-  const term = vals.warranty || (d.lifetime ? 'lifetime' : '');
-  if (term) {
-    const w = touch({ id: uid(), itemId: it.id, createdAt: Date.now(), type: 'Manufacturer', covers: '', startFrom: 'purchase', startDate: '', expiryOverride: '',
-      provider: '', contact: '', conditions: '', termUnit: term === 'lifetime' ? 'lifetime' : 'years', termValue: term === 'lifetime' ? '' : term });
-    D.warranties[w.id] = w;
-  }
+  draftWarranty(it.id, vals, d);
   d.status = 'accepted'; d.itemId = it.id;
   return it;
 }
 
+/* v1.26: add your own photos or PDFs to a note while reviewing it (a serial plate, the item itself, an emailed invoice). */
+async function addDraftFiles(dId, files) {
+  const d = IMP && IMP.drafts[dId]; if (!d) return 0;
+  let n = 0;
+  for (const file of files) {
+    const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name || '');
+    if (!isPdf && !/^image\//.test(file.type || '') && !/\.(jpe?g|png|heic|webp)$/i.test(file.name || '')) continue;
+    try {
+      let blob = file, mime = isPdf ? 'application/pdf' : file.type, thumb = null;
+      if (isPdf) thumb = await pdfThumbBlob(file).catch(() => null);
+      else { const c = await quickCompress(file); blob = c.full; thumb = c.thumb; mime = 'image/jpeg'; }
+      const fid = uid();
+      await idb.put('blobs', fid, blob); if (thumb) await idb.put('thumbs', fid, thumb);
+      d.files.push({ id: fid, mime, origName: file.name || '', size: blob.size, thumb: !!thumb, kind: isPdf ? 'Tax invoice' : 'Photo', added: true });
+      n++;
+    } catch (e) { /* unreadable: skipped */ }
+  }
+  if (n) await saveImport();
+  return n;
+}
+/* The warranty typed on the draft card (v1.26: type, months, end date, provider and conditions too). */
+function draftHasWarranty(vals) { return !!(vals.warranty || vals.wends); }
+function draftWarranty(itemId, vals, d) {
+  const term = vals.warranty || (d && d.lifetime && vals.warranty === undefined ? 'lifetime' : '');
+  if (!term && !vals.wends) return null;
+  const unit = term === 'lifetime' ? 'lifetime' : /^m\d+$/.test(term) ? 'months' : 'years';
+  const w = touch({ id: uid(), itemId, createdAt: Date.now(), type: vals.wtype || D.lists.warrantyTypes[0] || 'Manufacturer', covers: (vals.covers || '').trim(), startFrom: 'purchase', startDate: '',
+    expiryOverride: vals.wends || '', provider: (vals.provider || '').trim(), contact: (vals.contact || '').trim(), conditions: (vals.conditions || '').trim(),
+    termUnit: unit, termValue: unit === 'lifetime' || !term ? '' : term.replace(/^m/, '') });
+  D.warranties[w.id] = w;
+  return w;
+}
 function draftKind(f) { return f.kind || (/^image\//.test(f.mime) ? 'Receipt' : f.mime === 'application/pdf' ? 'Tax invoice' : 'Other'); }
 /* What's been typed on the draft card survives editing, labelling or removing a picture. */
 let IMP_FORM = null;
@@ -1460,6 +1487,7 @@ function restoreDraftForm() {
   const src = IMP_FORM && IMP_FORM.id === form.dataset.id ? IMP_FORM.vals : d && d.saved;
   if (!src) return;
   for (const [k, v] of Object.entries(src)) { const el = form.elements[k]; if (el && el.type !== 'submit') el.value = v; }
+  const wd = document.getElementById('impWdet'); if (wd && ['covers', 'wends', 'provider', 'contact', 'conditions'].some((k) => src[k])) wd.open = true;
   const st = form.elements.status; if (st) { const b = document.getElementById('impAccept'), n = document.getElementById('impStatusNote'); if (b) b.textContent = st.value === 'Active' ? 'Accept' : 'Archive'; if (n) n.hidden = st.value === 'Active'; }
 }
 function draftFileSheet(dId, fId) {
@@ -1513,14 +1541,26 @@ function viewImport() {
       '<span class="cap">' + esc(draftKind(f)) + '</span></button>' +
       '<button type="button" class="btn quiet draftopt" data-act="impfile" data-d="' + d.id + '" data-f="' + f.id + '">Options</button></div>').join('') + '</div><div class="muted" style="font-size:13px">Tap a picture to see it full size. Options lets you crop, rotate, relabel or remove it.</div>';
     else h += '<div class="muted">No pictures left on this note.</div>';
+    h += '<div class="btns"><label class="btn quiet" for="impCam">' + I.plus + 'Take a photo</label><label class="btn quiet" for="impAdd">' + I.plus + 'Add photos or PDFs</label></div>' +
+      '<input id="impCam" class="sr" type="file" accept="image/*" capture="environment" data-d="' + d.id + '"><input id="impAdd" class="sr" type="file" accept="image/*,application/pdf" multiple data-d="' + d.id + '">';
     if (dupItem) h += '<div class="warn">Looks like <a href="#/item/' + dupItem.id + '">' + esc(dupItem.name) + '</a>, already in Our Gear. Merge adds these files and notes to it.</div>';
     h += '<label class="field req"><span>Item name</span><input name="name" value="' + esc(d.title) + '" required></label>';
     h += '<div class="grid2"><label class="field"><span>Date</span><input name="date" type="date" value="' + esc(d.date || '') + '"></label>' +
       '<label class="field"><span>Price (AUD)</span><input name="total" type="number" inputmode="decimal" step="0.01" min="0" value="' + esc(d.total) + '"></label></div>';
     h += '<label class="field"><span>Store</span>' + storeBox(d.store) + '</label>';
-    h += '<div class="grid2"><label class="field"><span>Category</span><select name="category">' + opt('', '', 'Choose…') + D.lists.categories.map((c) => opt(c, '')).join('') + '</select></label>' +
-      '<label class="field"><span>Warranty</span><select name="warranty">' + opt('', d.lifetime ? 'lifetime' : '', 'None or unknown') + opt('lifetime', d.lifetime ? 'lifetime' : '', 'Lifetime') +
-      [1, 2, 3, 5, 7, 10, 25].map((y) => opt(String(y), '', y + ' year' + (y > 1 ? 's' : ''))).join('') + '</select></label></div>';
+    h += scanField('model', 'Model', '') + scanField('serial', 'Serial number', '', 'Type it, or tap the scan button');
+    h += '<label class="field"><span>Category</span><select name="category">' + opt('', '', 'Choose…') + D.lists.categories.map((c) => opt(c, '')).join('') + '</select></label>';
+    const wl = d.lifetime ? 'lifetime' : '';
+    h += '<div class="grid2"><label class="field"><span>Warranty</span><select name="warranty">' + opt('', wl, 'None or unknown') + opt('lifetime', wl, 'Lifetime') +
+      [['m3', '3 months'], ['m6', '6 months']].map(([k, l]) => opt(k, wl, l)).join('') +
+      [1, 2, 3, 4, 5, 7, 10, 15, 20, 25].map((y) => opt(String(y), wl, y + ' year' + (y > 1 ? 's' : ''))).join('') + '</select></label>' +
+      '<label class="field"><span>Warranty type</span><select name="wtype">' + D.lists.warrantyTypes.map((t) => opt(t, D.lists.warrantyTypes[0])).join('') + '</select></label></div>';
+    h += '<details id="impWdet"><summary class="muted">More warranty details</summary>' +
+      '<label class="field"><span>Covers</span><textarea name="covers" class="grow" rows="2" placeholder="Whole item, or what\'s covered, e.g. motor 10 years, parts and labour 2 years"></textarea></label>' +
+      '<label class="field"><span>Ends on (if you know the date)</span><input name="wends" type="date"></label>' +
+      '<div class="grid2"><label class="field"><span>Provider</span><input name="provider"></label><label class="field"><span>Phone or website</span><input name="contact"></label></div>' +
+      '<label class="field"><span>Conditions</span><textarea name="conditions" class="grow" rows="2" placeholder="Original purchaser only, registration needed, parts only…"></textarea></label>' +
+      '<div class="muted" style="font-size:13px">It starts from the purchase date. You can add more warranties on the item page later.</div></details>';
     h += '<div class="grid2"><label class="field"><span>Property</span><select name="propertyId">' + D.lists.properties.map((p) => opt(p.id, IMP.lastProp || D.lists.properties[0].id, p.name)).join('') + '</select></label>' +
       '<label class="field"><span>Location</span><input name="location" list="locs2"></label></div><datalist id="locs2">' + D.lists.locations.map((l) => '<option value="' + esc(l) + '">').join('') + '</datalist>';
     if (d.text) h += '<details><summary class="muted">Note text</summary><div style="white-space:pre-line;font-size:13px;margin-top:6px">' + esc(d.text.slice(0, 2000)) + '</div></details>';
@@ -2844,6 +2884,13 @@ document.addEventListener('click', (e) => {
   const l = e.target.closest('label[for="camIn"], label[for="pickIn"]');
   if (l) try { sessionStorage.setItem('og_snapping', JSON.stringify({ at: Date.now(), target: SNAP_TARGET, type: SNAP_TYPE, claim: CLAIM_TARGET, cam: l.htmlFor === 'camIn' })); } catch (e2) { /* ignore */ }
 }, true);
+/* v1.26: before the camera or file picker opens on an Evernote note, keep what's typed (Android can close the app while the camera is open). */
+document.addEventListener('click', (e) => {
+  const l = e.target.closest && e.target.closest('label[for="impCam"], label[for="impAdd"]'); if (!l) return;
+  saveDraftForm();
+  const d = IMP_FORM && IMP && IMP.drafts[IMP_FORM.id];
+  if (d) { d.saved = Object.assign({}, IMP_FORM.vals); delete d.saved.act; saveImport(); }
+}, true);
 document.addEventListener('change', (e) => { if (e.target.id === 'camIn' || e.target.id === 'pickIn') try { sessionStorage.removeItem('og_snapping'); } catch (e2) { /* ignore */ } }, true);
 function resumeSnap() {
   let s = null; try { s = JSON.parse(sessionStorage.getItem('og_snapping') || 'null'); sessionStorage.removeItem('og_snapping'); } catch (e) { return; }
@@ -3322,6 +3369,15 @@ document.addEventListener('change', async (e) => {
     toast(ids.length + ' photo' + (ids.length === 1 ? '' : 's') + ' added' + (ids.length < files.length ? ' (' + (files.length - ids.length) + ' couldn\'t be read)' : '') + '. Use Edit picture on any of them to crop.');
     return;
   }
+  if ((t.id === 'impAdd' || t.id === 'impCam') && t.files && t.files.length) {
+    const files = Array.from(t.files);
+    saveDraftForm();
+    toast('Adding ' + files.length + ' file' + (files.length === 1 ? '' : 's') + '…');
+    const n = await addDraftFiles(t.dataset.d, files);
+    render();
+    toast(n ? n + ' added to this note. Tap Options on any of them to crop or relabel.' : 'Couldn\'t read ' + (files.length === 1 ? 'that file' : 'those files'));
+    return;
+  }
   if (t.id === 'logPics' && t.files && t.files.length) {
     const form = t.closest('form[data-form="log"]'), files = Array.from(t.files);
     const lab = form.querySelector('label[for="logPics"]'); if (lab) lab.textContent = 'Adding ' + files.length + ' file' + (files.length === 1 ? '' : 's') + '…';
@@ -3438,7 +3494,9 @@ document.addEventListener('submit', async (e) => {
       for (const f of d.files) { await idb.del('blobs', f.id); await dropThumb(f.id); }
       await saveImport(); render(); return;
     }
-    const vals = { name: v('name'), date: v('date'), total: v('total'), store: v('store'), category: v('category'), warranty: v('warranty'), propertyId: v('propertyId'), location: v('location'), status: v('status') || 'Active' };
+    const vals = { name: v('name'), date: v('date'), total: v('total'), store: v('store'), category: v('category'), warranty: v('warranty'), propertyId: v('propertyId'), location: v('location'), model: v('model'), serial: v('serial'), wtype: v('wtype'), covers: v('covers'), wends: v('wends'), provider: v('provider'), contact: v('contact'), conditions: v('conditions'), status: v('status') || 'Active' };
+    const wExtra = ['covers', 'provider', 'contact', 'conditions'].some((k) => vals[k].trim());
+    if (wExtra && !draftHasWarranty(vals)) { toast('Choose how long the warranty is, or enter the date it ends'); const wd = document.getElementById('impWdet'); if (wd) wd.open = true; return; }
     IMP.lastProp = vals.propertyId;
     if (act === 'merge') {
       openMergePicker(d.id, vals); return;
@@ -3559,9 +3617,13 @@ let MERGE_VALS = null;
 ACT.impmerge = async (el) => {
   const d = IMP.drafts[el.dataset.draft], it = D.items[el.dataset.id], vals = MERGE_VALS || {};
   draftFileRecs(Object.assign({}, d, { date: vals.date || d.date, store: vals.store || d.store, total: vals.total === undefined ? d.total : vals.total }), it.id).forEach((f) => { D.files[f.id] = f; });
-  it.notes = (it.notes ? it.notes + '\n\n' : '') + d.text + '\n(Merged from ' + IMP.source + ' note "' + d.title + '")';
+  // Model and serial fill empty boxes; if the item already has different ones, they're kept and the new ones go in the notes.
+  const extra = [];
+  [['model', 'Model'], ['serial', 'Serial']].forEach(([k, l]) => { const x = (vals[k] || '').trim(); if (!x) return; if (!it[k]) it[k] = x; else if (it[k] !== x) extra.push(l + ' on this receipt: ' + x); });
+  it.notes = (it.notes ? it.notes + '\n\n' : '') + d.text + (extra.length ? '\n' + extra.join('\n') : '') + '\n(Merged from ' + IMP.source + ' note "' + d.title + '")';
+  const mw = draftHasWarranty(vals) ? draftWarranty(it.id, vals, null) : null;
   touch(it); d.status = 'accepted'; d.itemId = it.id;
-  await saveImport(); await saveData(); closeSheet(); toast('Merged into ' + it.name); render();
+  await saveImport(); await saveData(); closeSheet(); toast('Merged into ' + it.name + (mw ? ', with the warranty' : '')); render();
 };
 
 /* Save whatever is on the Snap screen as a file, then go where the person asked. */
