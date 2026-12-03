@@ -1,7 +1,7 @@
 /* Our Gear v1.0 — purchases, receipts and warranties.
    Offline web app. Records live on the phone (IndexedDB) and sync to Dropbox. */
 'use strict';
-const APP_VERSION = '1.24';
+const APP_VERSION = '1.25';
 const DROPBOX_KEY = '5ddeosl2pq5dl33';
 const DATA_PATH = '/data/ourgear-data.json';
 const OWNERS = ['Shaun', 'Lyndsey', 'Alex', 'Shared'];
@@ -2661,6 +2661,8 @@ async function openScanner(input, label) {
     '<div class="scan-view"><video playsinline muted autoplay></video><div class="scan-frame" aria-hidden="true"></div></div>' +
     '<div class="scan-msg" id="scanmsg" aria-live="polite">Starting the camera…</div>' +
     '<div class="scan-results" id="scanres"></div>' +
+    '<div class="scan-btns scan-cam"><button class="btn" data-act="scanzoom" id="scanzoom" hidden>Zoom 1×</button>' +
+    '<button class="btn" data-act="scancam" id="scancam" hidden>Switch camera</button></div>' +
     '<div class="scan-btns"><button class="btn" data-act="scantorch" id="scantorch" hidden>Torch on</button>' +
     '<button class="btn" data-act="scantext">Read text instead</button></div>';
   document.body.appendChild(el);
@@ -2669,22 +2671,71 @@ async function openScanner(input, label) {
   const msg = (t) => { const m = document.getElementById('scanmsg'); if (m) m.textContent = t; };
   try {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('nocam');
-    SCAN.stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+    SCAN.stream = await startCamera(localStorage.getItem('og_scancam') || '');
   } catch (e) {
     msg(e && e.name === 'NotAllowedError' ? 'Our Gear isn\'t allowed to use the camera. Allow it in your phone\'s settings (Apps → Chrome or Samsung Internet → Permissions → Camera), then try again.'
       : 'Couldn\'t start the camera on this phone. Type the number in instead.');
     return;
   }
   if (!SCAN) { return; }
-  const v = el.querySelector('video'); v.srcObject = SCAN.stream;
-  try { await v.play(); } catch (e) { /* autoplay with muted usually works */ }
-  const track = SCAN.stream.getVideoTracks()[0];
-  try { if (track.getCapabilities && track.getCapabilities().torch) document.getElementById('scantorch').hidden = false; } catch (e) { /* no torch */ }
-  msg('Point at the barcode. Hold steady about a hand\'s width away.');
+  await showCamera();
+  await listCameras();
+  msg('Point at the barcode. Blurry? Move back a little and tap Zoom, or try Switch camera.');
   try { SCAN.read = await barcodeReader(); } catch (e) { msg('The barcode reader couldn\'t load. Try "Read text instead", or type the number.'); return; }
   scanLoop();
 }
 
+/* Start a camera: the one picked before, otherwise the phone's main back camera. */
+async function startCamera(deviceId) {
+  const size = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+  if (deviceId) {
+    try { return await navigator.mediaDevices.getUserMedia({ audio: false, video: Object.assign({ deviceId: { exact: deviceId } }, size) }); }
+    catch (e) { localStorage.removeItem('og_scancam'); } // that camera's gone: use the default
+  }
+  return navigator.mediaDevices.getUserMedia({ audio: false, video: Object.assign({ facingMode: { ideal: 'environment' } }, size) });
+}
+/* Show the camera, keep it focusing, and offer the torch and zoom if this camera has them. */
+async function showCamera() {
+  if (!SCAN) return;
+  const v = SCAN.el.querySelector('video'); v.srcObject = SCAN.stream;
+  try { await v.play(); } catch (e) { /* autoplay with muted usually works */ }
+  const track = SCAN.stream.getVideoTracks()[0];
+  let caps = {}; try { caps = track.getCapabilities ? track.getCapabilities() : {}; } catch (e) { caps = {}; }
+  SCAN.caps = caps; SCAN.torch = false; SCAN.zoom = 1;
+  if ((caps.focusMode || []).includes('continuous')) { try { await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) { /* keeps its own focus */ } }
+  const t = document.getElementById('scantorch'); if (t) { t.hidden = !caps.torch; t.textContent = 'Torch on'; }
+  const z = document.getElementById('scanzoom');
+  if (z) { const max = caps.zoom && caps.zoom.max || 1; z.hidden = !(max >= 1.5); z.textContent = 'Zoom 1×'; }
+}
+/* Offer Switch camera when the phone has more than one back camera (main, wide, zoom...). */
+async function listCameras() {
+  let cams = [];
+  try { cams = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput'); } catch (e) { return; }
+  const back = cams.filter((d) => !/front|user|face/i.test(d.label || ''));
+  SCAN.cams = back.length ? back : cams;
+  const b = document.getElementById('scancam'); if (b) b.hidden = SCAN.cams.length < 2;
+}
+async function switchCamera() {
+  if (!SCAN || !SCAN.cams || SCAN.cams.length < 2) return;
+  const cur = SCAN.stream && SCAN.stream.getVideoTracks()[0], curId = cur && cur.getSettings ? cur.getSettings().deviceId : '';
+  const i = SCAN.cams.findIndex((c) => c.deviceId === curId), next = SCAN.cams[(i + 1) % SCAN.cams.length];
+  try { SCAN.stream.getTracks().forEach((t) => t.stop()); } catch (e) { /* ignore */ }
+  try { SCAN.stream = await startCamera(next.deviceId); } catch (e) { document.getElementById('scanmsg').textContent = 'That camera couldn\'t start. Try Switch camera again.'; return; }
+  localStorage.setItem('og_scancam', next.deviceId); // remembered for next time
+  await showCamera();
+  const n = SCAN.cams.indexOf(next) + 1;
+  document.getElementById('scanmsg').textContent = 'Camera ' + n + ' of ' + SCAN.cams.length + '. Use the one that looks sharpest; it\'s remembered next time.';
+  if (!SCAN.found && SCAN.read) { clearTimeout(SCAN.timer); scanLoop(); }
+}
+/* Zoom steps 1x, 2x, 3x (up to what the camera allows): hold the phone further back so it can focus. */
+async function cycleZoom() {
+  if (!SCAN || !SCAN.caps || !SCAN.caps.zoom) return;
+  const max = SCAN.caps.zoom.max, min = SCAN.caps.zoom.min || 1;
+  const steps = [1, 2, 3].filter((x) => x <= max + 0.01);
+  const next = steps[(steps.indexOf(SCAN.zoom) + 1) % steps.length] || 1;
+  try { await SCAN.stream.getVideoTracks()[0].applyConstraints({ advanced: [{ zoom: Math.max(min, next) }] }); SCAN.zoom = next; } catch (e) { return; }
+  const z = document.getElementById('scanzoom'); if (z) z.textContent = 'Zoom ' + next + '×';
+}
 /* The phone's own barcode reader if it has one, otherwise the bundled backup. Returns async (video) => [values]. */
 async function barcodeReader() {
   if ('BarcodeDetector' in window) {
@@ -2962,6 +3013,8 @@ const ACT = {
   scanagain() { if (!SCAN) return; SCAN.found = false; document.getElementById('scanres').innerHTML = ''; document.getElementById('scanmsg').textContent = 'Point at the barcode. Hold steady about a hand\'s width away.'; if (SCAN.read) scanLoop(); },
   scantext() { scanText(); },
   scantorch() { toggleTorch(); },
+  scanzoom() { cycleZoom(); },
+  scancam() { switchCamera(); },
   scanclose() { closeScanner(); },
   storeopen(el) { const box = el.closest('.storebox'), l = box.querySelector('.storelist'); if (l.hidden) showStores(box, ''); else hideStores(box); },
   storepick(el) {
